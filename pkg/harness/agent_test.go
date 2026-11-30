@@ -35,6 +35,7 @@ import (
 // size as the step reports it, ttl how long its prompt cache lasts.
 type turn struct {
 	code, on   string
+	background bool
 	input, ttl int
 }
 
@@ -75,7 +76,11 @@ func newRig(t *testing.T) *rig {
 			return hdr, nil
 		}
 		hdr.Stop = "tool_use"
-		emit(statefile.Record{Header: statefile.Header{Kind: statefile.Call, Type: "application/json"}, Body: fmt.Appendf(nil, `{"name":"run","arguments":{"worker":%q,"interpreter":"bash","code":%q}}`, cmp.Or(tn.on, "w1"), tn.code)})
+		args := fmt.Sprintf(`{"worker":%q,"interpreter":"bash","code":%q}`, cmp.Or(tn.on, "w1"), tn.code)
+		if tn.background {
+			args = fmt.Sprintf(`{"worker":%q,"interpreter":"bash","code":%q,"background":true}`, cmp.Or(tn.on, "w1"), tn.code)
+		}
+		emit(statefile.Record{Header: statefile.Header{Kind: statefile.Call, Type: "application/json"}, Body: fmt.Appendf(nil, `{"name":"run","arguments":%s}`, args)})
 		return hdr, nil
 	}
 	r.h = &Harness{
@@ -142,6 +147,18 @@ func (r *rig) serve(conn net.Conn) {
 			event := f.Kind + " " + f.Session + f.Path
 			switch f.Kind {
 			case worker.Run:
+				if f.Job != "" {
+					path := "/scratch/jobs/" + f.Job + ".log"
+					send(worker.Frame{Header: worker.Header{ID: f.ID, Kind: worker.Started, Pid: 4242, Path: path}})
+					reply.Kind, reply.Path = worker.Result, path
+					switch string(f.Body) {
+					case "bigjob":
+						reply.Cut, reply.Body = 5000, []byte("tail line\n")
+					case "smalljob":
+						reply.Body = []byte("tail line\n")
+					}
+					break
+				}
 				if string(f.Body) == "wait" {
 					r.started <- struct{}{}
 					<-r.release
@@ -1321,4 +1338,69 @@ func TestContinueAgent(t *testing.T) {
 	if r.steps != 3 {
 		t.Fatalf("%d model calls, want 3", r.steps)
 	}
+}
+
+// A background job whose output was cut reaches the model with a notice, so it
+// knows to read the log the message names.
+func TestBackgroundJobCutNotice(t *testing.T) {
+	r := newRig(t)
+	var steps int
+	r.step = func(string) turn {
+		steps++
+		if steps == 1 {
+			return turn{code: "bigjob", background: true, input: 10}
+		}
+		return turn{input: 10}
+	}
+	a := r.create(api.AgentCreate{Config: r.conf(10000, 0, "w1")}, "web")
+	if _, _, err := r.h.PostAgent(context.Background(), a.ID, "web", "", []Part{{Type: "text/plain", Body: []byte("go")}}); err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := r.untilJobMessage(a); ok {
+		if !strings.Contains(msg, "5000 lines cut") || !strings.Contains(msg, "Log: /scratch/jobs/") || !strings.Contains(msg, "tail line") {
+			t.Fatalf("job message: %q", msg)
+		}
+	}
+}
+
+// A job that stayed within the limits gets no cut notice: the message keeps
+// its shape.
+func TestBackgroundJobNoCutNotice(t *testing.T) {
+	r := newRig(t)
+	var steps int
+	r.step = func(string) turn {
+		steps++
+		if steps == 1 {
+			return turn{code: "smalljob", background: true, input: 10}
+		}
+		return turn{input: 10}
+	}
+	a := r.create(api.AgentCreate{Config: r.conf(10000, 0, "w1")}, "web")
+	if _, _, err := r.h.PostAgent(context.Background(), a.ID, "web", "", []Part{{Type: "text/plain", Body: []byte("go")}}); err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := r.untilJobMessage(a); ok {
+		if strings.Contains(msg, "lines cut") {
+			t.Fatalf("job message has a cut notice: %q", msg)
+		}
+		if !strings.Contains(msg, "tail line") {
+			t.Fatalf("job message: %q", msg)
+		}
+	}
+}
+
+// untilJobMessage waits for the job's completion message and returns its body.
+func (r *rig) untilJobMessage(a api.Agent) (string, bool) {
+	r.t.Helper()
+	var msg string
+	r.until(func() bool {
+		for _, rec := range r.chain(a.Sessions[0]) {
+			if rec.Kind == statefile.Message && rec.Via == "job" {
+				msg = string(rec.Body)
+				return true
+			}
+		}
+		return false
+	})
+	return msg, msg != ""
 }
