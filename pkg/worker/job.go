@@ -59,11 +59,9 @@ func (s *server) job(f Frame, it interp) (Frame, error) {
 	if err := s.send(Frame{Header: Header{ID: f.ID, Kind: Started, Pid: e.cmd.Process.Pid, Path: path}}); err != nil {
 		return Frame{}, err
 	}
-	var tail []byte
+	var tail jobTail
 	exit, _, err := e.run(context.Background(), string(f.Body), "mp-done-"+f.ID, func(b []byte) error {
-		if tail = append(tail, b...); len(tail) > 2*MaxBytes {
-			tail = bytes.Clone(tail[len(tail)-MaxBytes:])
-		}
+		tail.add(b)
 		_, err := w.Write(b)
 		return err
 	})
@@ -85,7 +83,36 @@ func (s *server) job(f Frame, it interp) (Frame, error) {
 	if err := w.Close(); err != nil {
 		return Frame{}, err
 	}
-	return Frame{Header: Header{Kind: Result, Exit: exit, Path: path}, Body: tail}, nil
+	return Frame{Header: Header{Kind: Result, Exit: exit, Path: path, Cut: tail.cut}, Body: tail.b}, nil
+}
+
+// jobTail keeps the last MaxBytes of a job's output, dropping whole lines off
+// the front once the buffer passes twice that. It counts the lines dropped, a
+// line split mid-tail counting as one, so the result can say how much of the
+// log did not reach the harness. The arithmetic matches Remote.Run's clamp.
+type jobTail struct {
+	b   []byte
+	cut int
+	mid bool // b starts inside a line already counted
+}
+
+func (t *jobTail) add(b []byte) {
+	t.b = append(t.b, b...)
+	if len(t.b) <= 2*MaxBytes {
+		return
+	}
+	drop := len(t.b) - MaxBytes
+	if i := bytes.IndexByte(t.b[drop:len(t.b)-1], '\n'); i >= 0 {
+		drop += i + 1
+	}
+	t.cut += bytes.Count(t.b[:drop], []byte("\n"))
+	if t.mid {
+		t.cut--
+	}
+	if t.mid = t.b[drop-1] != '\n'; t.mid {
+		t.cut++
+	}
+	t.b = bytes.Clone(t.b[drop:])
 }
 
 // killJobs ends every job of a session.
